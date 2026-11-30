@@ -193,3 +193,69 @@ def test_qemu_port_forwarding_with_netdev(qemu_target, qemu_driver, qemu_mock):
     assert qemu_driver._forwarded_ports == {}
 
     qemu_target.deactivate(qemu_driver)
+
+def test_qemu_external_qmp_socket(qemu_target, mocker):
+    popen_mock = mocker.patch('subprocess.Popen')
+    socket_mock = mocker.patch('socket.socket')
+    qmp_mock = mocker.patch('labgrid.driver.qemudriver.QMPMonitor')
+    qmp_mock.return_value.execute.return_value = {"status": "running", "running": True}
+
+    q = QEMUDriver(
+        qemu_target,
+        "qemu_ext",
+        qemu_bin="qemu",
+        memory="512M",
+        qmp_socket="/tmp/vm-qmp.sock",
+        serial_socket="/tmp/vm-serial.sock")
+    qemu_target.activate(q)
+
+    assert not popen_mock.called
+    socket_mock.return_value.connect.assert_any_call("/tmp/vm-qmp.sock")
+    socket_mock.return_value.connect.assert_any_call("/tmp/vm-serial.sock")
+    qmp_mock.return_value.execute.assert_any_call("query-status", {})
+    assert q.status == 1
+
+    q.off()
+    qmp_mock.return_value.execute.assert_any_call("stop", {})
+    qmp_mock.return_value.execute.assert_any_call("system_reset", {})
+
+    qemu_target.deactivate(q)
+    executed = [c.args[0] for c in qmp_mock.return_value.execute.call_args_list]
+    assert "quit" not in executed
+
+def test_qemu_external_serial_socket(qemu_target, mocker):
+    mocker.patch('subprocess.Popen')
+    socket_mock = mocker.patch('socket.socket')
+    qmp_mock = mocker.patch('labgrid.driver.qemudriver.QMPMonitor')
+    qmp_mock.return_value.execute.return_value = {"status": "paused", "running": False}
+
+    q = QEMUDriver(
+        qemu_target,
+        "qemu_ext_serial",
+        qemu_bin="qemu",
+        memory="512M",
+        qmp_socket="/tmp/vm-qmp.sock",
+        serial_socket="/tmp/vm-serial.sock")
+    qemu_target.activate(q)
+
+    assert q.status == 0
+    connects = [c.args[0] for c in socket_mock.return_value.connect.call_args_list]
+    assert connects == ["/tmp/vm-qmp.sock", "/tmp/vm-serial.sock"]
+
+    qemu_target.deactivate(q)
+
+def test_qemu_socket_args_must_be_set_together(qemu_target):
+    with pytest.raises(ExecutionError):
+        QEMUDriver(
+            qemu_target,
+            "qemu_bad1",
+            qemu_bin="qemu",
+            memory="512M",
+            serial_socket="/tmp/vm-serial.sock").on_activate()
+    with pytest.raises(ExecutionError):
+        QEMUDriver(
+            qemu_target,
+            "qemu_bad2",
+            qemu_bin="qemu",
+            memory="512M",
+            qmp_socket="/tmp/vm-qmp.sock").on_activate()

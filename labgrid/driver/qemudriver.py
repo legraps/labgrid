@@ -19,6 +19,7 @@ from ..step import step
 from .common import Driver
 from .consoleexpectmixin import ConsoleExpectMixin
 from ..util.qmp import QMPMonitor, QMPError
+from ..util.timeout import Timeout
 from .exception import ExecutionError
 
 
@@ -51,6 +52,12 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
             egl-headless: Create a headless GPU-backed graphics card. Requires host support
             qemu-default: Don't override QEMU default settings
         nic (str): optional, configuration string to pass to QEMU to create a network interface
+        qmp_socket (str): optional, path to the QMP socket of an already running QEMU
+            instance (started with -qmp unix:<path>,server=on,wait=off). When set, no
+            QEMU process is started and the driver connects to this socket instead
+            (requires serial_socket)
+        serial_socket (str): optional, path to the serial console socket of an already
+            running QEMU instance (required when qmp_socket is set)
     """
     qemu_bin = attr.ib(validator=attr.validators.instance_of(str))
     memory = attr.ib(validator=attr.validators.instance_of(str))
@@ -97,6 +104,12 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
         ))
     )
     nic = attr.ib(
+        default=None,
+        validator=attr.validators.optional(attr.validators.instance_of(str)))
+    qmp_socket = attr.ib(
+        default=None,
+        validator=attr.validators.optional(attr.validators.instance_of(str)))
+    serial_socket = attr.ib(
         default=None,
         validator=attr.validators.optional(attr.validators.instance_of(str)))
     linesep = attr.ib(default="\n", validator=attr.validators.instance_of(str))
@@ -228,7 +241,48 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
 
         return cmd
 
+    def _connect_unix_socket(self, path, timeout=5.0):
+        """Connect to a unix socket, retrying until the timeout expires (the
+        peer may still be starting up)"""
+        t = Timeout(float(timeout))
+        while True:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.connect(path)
+                return sock
+            except (FileNotFoundError, ConnectionRefusedError) as exc:
+                sock.close()
+                if t.expired:
+                    raise IOError(f"Unable to connect to unix socket '{path}': {exc}") from exc
+                time.sleep(0.1)
+
+    def _activate_external(self):
+        """Connect to an already running QEMU instance via its QMP socket"""
+        self._qmp_clientsocket = self._connect_unix_socket(self.qmp_socket)
+        self.logger.debug("connected to QMP socket %s", self.qmp_socket)
+        self._qmp_file = self._qmp_clientsocket.makefile("rwb")
+
+        try:
+            self.qmp = QMPMonitor(self._qmp_file, self._qmp_file)
+        except QMPError as exc:
+            raise IOError(f"QMP error on socket '{self.qmp_socket}': {exc}") from exc
+
+        if self.serial_socket is not None:
+            self._clientsocket = self._connect_unix_socket(self.serial_socket)
+            self._clientsocket.setblocking(0)
+            self.logger.debug("connected to serial socket %s", self.serial_socket)
+
+        status = self.qmp.execute("query-status")
+        self.status = 1 if status.get("running") else 0
+
     def on_activate(self):
+        if (self.qmp_socket is None) != (self.serial_socket is None):
+            raise ExecutionError("qmp_socket and serial_socket must be set together")
+
+        if self.qmp_socket is not None:
+            self._activate_external()
+            return
+
         self._tempdir = tempfile.mkdtemp(prefix="labgrid-qemu-tmp-")
         sockpath = f"{self._tempdir}/serialrw"
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -294,7 +348,8 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
                 self._child.communicate(timeout=1)
 
             self._child = None
-            self.qmp = None
+
+        self.qmp = None
 
         if self._qmp_file:
             self._qmp_file.close()
