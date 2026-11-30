@@ -49,14 +49,6 @@ def qemu_driver(qemu_target, qemu_mock):
 def qemu_mock(mocker):
     popen_mock = mocker.patch('subprocess.Popen')
     instance_mock = mocker.MagicMock()
-    instance_mock.stdout.readline.return_value = b"""
-    {
-      "QMP": {
-        "version": {}
-      },
-      "return": {}
-    }
-    """
 
     instance_mock.wait = mocker.MagicMock(side_effect=subprocess.TimeoutExpired(cmd='qemu', timeout=0.5))
     instance_mock.communicate = mocker.MagicMock(return_value=(b"", b""))
@@ -68,9 +60,21 @@ def qemu_mock(mocker):
     socket_mock = mocker.patch('socket.socket')
     socket_mock.return_value.accept.return_value = mocker.MagicMock(), ''
 
+    qmp_file_mock = socket_mock.return_value.accept.return_value[0].makefile.return_value
+    qmp_file_mock.readline.return_value = b"""
+    {
+      "QMP": {
+        "version": {}
+      },
+      "return": {}
+    }
+    """
+
     version_mock = mocker.patch('subprocess.run')
     version_mock.return_value.returncode = 0
     version_mock.return_value.stdout = "QEMU emulator version 4.2.1"
+
+    return popen_mock
 
 @pytest.fixture
 def qemu_qmp_mock(mocker):
@@ -138,6 +142,15 @@ def test_qemu_activate_deactivate(qemu_target, qemu_driver, qemu_qmp_mock):
     qemu_driver.monitor_command("info")
     qemu_qmp_mock.assert_called_once()
     qemu_qmp_mock.return_value.execute.assert_called_with("info", {})
+
+    qemu_target.deactivate(qemu_driver)
+
+def test_qemu_activate_uses_qmp_unix_socket(qemu_target, qemu_driver, qemu_qmp_mock, qemu_mock):
+    qemu_target.activate(qemu_driver)
+
+    qemu_cmd = qemu_mock.call_args[0][0]
+    assert qemu_cmd[qemu_cmd.index("-qmp") + 1].startswith("unix:")
+    assert "stdio" not in qemu_cmd
 
     qemu_target.deactivate(qemu_driver)
 

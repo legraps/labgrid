@@ -110,6 +110,8 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
         self._tempdir = None
         self._socket = None
         self._clientsocket = None
+        self._qmp_clientsocket = None
+        self._qmp_file = None
         self._forwarded_ports = {}
 
     def get_qemu_version(self, qemu_bin):
@@ -233,11 +235,16 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
         self._socket.bind(sockpath)
         self._socket.listen(0)
 
+        qmp_sockpath = f"{self._tempdir}/qmp"
+        qmp_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qmp_listener.bind(qmp_sockpath)
+        qmp_listener.listen(0)
+
         qemu_cmd = self.get_qemu_base_args()
 
         qemu_cmd.append("-S")
         qemu_cmd.append("-qmp")
-        qemu_cmd.append("stdio")
+        qemu_cmd.append(f"unix:{qmp_sockpath}")
 
         qemu_cmd.append("-chardev")
         qemu_cmd.append(f"socket,id=serialsocket,path={sockpath}")
@@ -245,7 +252,7 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
         qemu_cmd.append("chardev:serialsocket")
 
         self.logger.debug("Starting with: %s", qemu_cmd)
-        self._child = subprocess.Popen(qemu_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._child = subprocess.Popen(qemu_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         try:
             self._child.wait(timeout=0.5)
@@ -262,8 +269,13 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
         self._clientsocket.setblocking(0)
         self.logger.debug("new connection from %s", address)
 
+        self._qmp_clientsocket, address = qmp_listener.accept()
+        qmp_listener.close()
+        self.logger.debug("new QMP connection from %s", address)
+        self._qmp_file = self._qmp_clientsocket.makefile("rwb")
+
         try:
-            self.qmp = QMPMonitor(self._child.stdout, self._child.stdin)
+            self.qmp = QMPMonitor(self._qmp_file, self._qmp_file)
         except QMPError as exc:
             if self._child.poll() is not None:
                 _, err = self._child.communicate()
@@ -283,6 +295,14 @@ class QEMUDriver(ConsoleExpectMixin, Driver, PowerProtocol, ConsoleProtocol):
 
             self._child = None
             self.qmp = None
+
+        if self._qmp_file:
+            self._qmp_file.close()
+            self._qmp_file = None
+
+        if self._qmp_clientsocket:
+            self._qmp_clientsocket.close()
+            self._qmp_clientsocket = None
 
         if self._clientsocket:
             self._clientsocket.close()
